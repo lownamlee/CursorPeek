@@ -15,11 +15,12 @@ pub(crate) use cursorpeek_core::LegacyEncoding;
 use cursorpeek_core::protocol::{DEFAULT_PREVIEW_CACHE_ENTRIES, MAX_PREVIEW_CACHE_ENTRIES};
 use windows::{
     Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS},
         Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
         System::Com::CoTaskMemFree,
         UI::Shell::{FOLDERID_LocalAppData, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath},
     },
-    core::{Error as WindowsError, PCWSTR, PWSTR},
+    core::{Error as WindowsError, HRESULT, PCWSTR, PWSTR},
 };
 
 const APPLICATION_DIRECTORY: &str = "CursorPeek";
@@ -32,6 +33,7 @@ const MAX_VALUE_BYTES: usize = 1_024;
 const MAX_UNKNOWN_SETTINGS: usize = 64;
 const MAX_KNOWN_FOLDER_UNITS: usize = 32_767;
 const TEMPORARY_FILE_ATTEMPTS: usize = 32;
+const INVALID_BACKUP_ATTEMPTS: usize = 32;
 
 const MIN_DWELL_DELAY_MS: u64 = 50;
 const MAX_DWELL_DELAY_MS: u64 = 2_000;
@@ -509,6 +511,87 @@ impl SettingsFile {
         Ok(document)
     }
 
+    pub(crate) fn load_for_startup(
+        &self,
+        confirm_recovery: impl FnOnce(&SettingsError) -> bool,
+    ) -> Result<Option<SettingsDocument>, SettingsError> {
+        match self.load_or_create() {
+            Ok(document) => Ok(Some(document)),
+            Err(error) if error.is_invalid_content() => {
+                if !confirm_recovery(&error) {
+                    return Ok(None);
+                }
+                let backup = self.archive_invalid_configuration()?;
+                self.finish_recovery(&backup).map(Some)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn invalid_backup_path(&self, attempt: usize) -> PathBuf {
+        let mut name = self
+            .path
+            .file_name()
+            .expect("the discovered configuration path always has a file name")
+            .to_owned();
+        name.push(if attempt == 0 {
+            ".invalid".to_owned()
+        } else {
+            format!(".invalid.{attempt}")
+        });
+        self.path.with_file_name(name)
+    }
+
+    fn archive_invalid_configuration(&self) -> Result<PathBuf, SettingsError> {
+        for attempt in 0..INVALID_BACKUP_ATTEMPTS {
+            let backup = self.invalid_backup_path(attempt);
+            match move_file_into_place(&self.path, &backup, false) {
+                Ok(()) => return Ok(backup),
+                Err(SettingsError::Windows { source, .. })
+                    if source.code() == HRESULT::from_win32(ERROR_ALREADY_EXISTS.0)
+                        || source.code() == HRESULT::from_win32(ERROR_FILE_EXISTS.0) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(SettingsError::BackupNameExhausted(self.path.clone()))
+    }
+
+    fn finish_recovery(&self, backup: &Path) -> Result<SettingsDocument, SettingsError> {
+        let archived = Self {
+            mode: self.mode,
+            path: backup.to_owned(),
+        };
+        // Re-read the archived bytes: a user may have corrected the configuration while the
+        // confirmation dialog was open. In that case retain their settings instead of resetting.
+        let outcome = match archived.load() {
+            Ok(Some(document)) => {
+                move_file_into_place(backup, &self.path, false).map(|()| document)
+            }
+            Err(error) if error.is_invalid_content() => {
+                let defaults = SettingsDocument::default();
+                self.save_with_replace(&defaults, false).map(|()| defaults)
+            }
+            Err(error) => Err(error),
+            Ok(None) => Err(SettingsError::io(
+                "read the archived configuration",
+                backup.to_owned(),
+                io::Error::new(io::ErrorKind::NotFound, "the backup no longer exists"),
+            )),
+        };
+        outcome.map_err(|source| {
+            // Never replace a configuration another process created after archival. If restoration
+            // is blocked, the archived bytes remain at the exact backup path reported to the user.
+            let restoration = move_file_into_place(backup, &self.path, false)
+                .err()
+                .map(Box::new);
+            SettingsError::RecoveryFailed {
+                backup: backup.to_owned(),
+                source: Box::new(source),
+                restoration,
+            }
+        })
+    }
+
     fn load(&self) -> Result<Option<SettingsDocument>, SettingsError> {
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
@@ -550,6 +633,14 @@ impl SettingsFile {
     }
 
     pub(crate) fn save(&self, document: &SettingsDocument) -> Result<(), SettingsError> {
+        self.save_with_replace(document, true)
+    }
+
+    fn save_with_replace(
+        &self,
+        document: &SettingsDocument,
+        replace: bool,
+    ) -> Result<(), SettingsError> {
         let bytes = document
             .encode()
             .map_err(|source| SettingsError::InvalidConfiguration {
@@ -587,7 +678,7 @@ impl SettingsFile {
         })?;
         drop(file);
 
-        move_file_into_place(temporary.path(), &self.path)?;
+        move_file_into_place(temporary.path(), &self.path, replace)?;
         temporary.disarm();
         Ok(())
     }
@@ -671,20 +762,29 @@ fn create_temporary_file(directory: &Path) -> Result<(File, TemporaryPath), Sett
     Err(SettingsError::TemporaryNameExhausted(directory.to_owned()))
 }
 
-fn move_file_into_place(source: &Path, destination: &Path) -> Result<(), SettingsError> {
+fn move_file_into_place(
+    source: &Path,
+    destination: &Path,
+    replace: bool,
+) -> Result<(), SettingsError> {
     let source_wide = null_terminated_path(source)?;
     let destination_wide = null_terminated_path(destination)?;
-    // SAFETY: both buffers are live null-terminated UTF-16 paths. The temporary file and
-    // destination share a directory, so this cannot degrade into a cross-volume copy.
+    let flags = if replace {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_WRITE_THROUGH
+    };
+    // SAFETY: Both buffers are live null-terminated UTF-16 paths. Source and destination share a
+    // directory, so this cannot degrade into a cross-volume copy. Replacement is explicit.
     unsafe {
         MoveFileExW(
             PCWSTR(source_wide.as_ptr()),
             PCWSTR(destination_wide.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            flags,
         )
     }
     .map_err(|source| SettingsError::Windows {
-        operation: "publish the configuration",
+        operation: "move the configuration into place",
         source,
     })
 }
@@ -856,9 +956,22 @@ pub(crate) enum SettingsError {
     InvalidPath(String),
     InvalidKnownFolderPath,
     TemporaryNameExhausted(PathBuf),
+    BackupNameExhausted(PathBuf),
+    RecoveryFailed {
+        backup: PathBuf,
+        source: Box<SettingsError>,
+        restoration: Option<Box<SettingsError>>,
+    },
 }
 
 impl SettingsError {
+    fn is_invalid_content(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidConfiguration { .. } | Self::InvalidUtf8 { .. } | Self::TooLarge { .. }
+        )
+    }
+
     fn io(operation: &'static str, path: PathBuf, source: io::Error) -> Self {
         Self::Io {
             operation,
@@ -917,6 +1030,27 @@ impl fmt::Display for SettingsError {
                 "could not reserve a temporary configuration name in `{}`",
                 directory.display()
             ),
+            Self::BackupNameExhausted(path) => write!(
+                formatter,
+                "could not reserve a backup for `{}`; existing .invalid backups were preserved",
+                path.display()
+            ),
+            Self::RecoveryFailed {
+                backup,
+                source,
+                restoration,
+            } => {
+                write!(formatter, "settings recovery failed: {source}. ")?;
+                if let Some(restoration) = restoration {
+                    write!(
+                        formatter,
+                        "The original settings remain at `{}`; restoration failed: {restoration}",
+                        backup.display()
+                    )
+                } else {
+                    formatter.write_str("The original settings were restored.")
+                }
+            }
         }
     }
 }
@@ -928,11 +1062,13 @@ impl Error for SettingsError {
             Self::Windows { source, .. } => Some(source),
             Self::InvalidConfiguration { source, .. } => Some(source),
             Self::InvalidUtf8 { source, .. } => Some(source),
+            Self::RecoveryFailed { source, .. } => Some(source),
             Self::TooLarge { .. }
             | Self::UnsupportedMode { .. }
             | Self::InvalidPath(_)
             | Self::InvalidKnownFolderPath
-            | Self::TemporaryNameExhausted(_) => None,
+            | Self::TemporaryNameExhausted(_)
+            | Self::BackupNameExhausted(_) => None,
         }
     }
 }
@@ -946,10 +1082,12 @@ mod tests {
     };
     use std::{
         env, fs, io,
+        os::windows::fs::OpenOptionsExt,
         path::{Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
         time::Duration,
     };
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 
     static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 
@@ -1184,6 +1322,188 @@ mod tests {
             invalid
         );
         assert_no_temporary_files(path.parent().expect("config has a parent"));
+    }
+
+    #[test]
+    fn declining_recovery_preserves_the_file_and_creates_no_backup() {
+        let root = TestDirectory::new("recovery-declined");
+        let file = test_settings_file(&root, "local");
+        let directory = file.path().parent().unwrap();
+        fs::create_dir_all(directory).unwrap();
+        let invalid = b"dwell_delay_ms=49\n";
+        fs::write(file.path(), invalid).unwrap();
+        let mut confirmations = 0;
+
+        let loaded = file
+            .load_for_startup(|error| {
+                confirmations += 1;
+                assert!(error.to_string().contains("line 1"));
+                assert!(error.to_string().contains("expected 50-2000"));
+                false
+            })
+            .unwrap();
+
+        assert!(loaded.is_none());
+        assert_eq!(confirmations, 1);
+        assert_eq!(fs::read(file.path()).unwrap(), invalid);
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn accepted_recovery_preserves_all_invalid_bytes_and_existing_backups() {
+        for (label, invalid) in [
+            ("parse", b"theme=invalid\n".to_vec()),
+            ("utf8", vec![0xff, 0xfe]),
+            ("oversized", vec![b'x'; MAX_CONFIG_BYTES + 1]),
+        ] {
+            let root = TestDirectory::new(label);
+            let file = test_settings_file(&root, "local");
+            fs::create_dir_all(file.path().parent().unwrap()).unwrap();
+            fs::write(file.path(), &invalid).unwrap();
+            fs::write(file.invalid_backup_path(0), b"older backup").unwrap();
+
+            let loaded = file.load_for_startup(|_| true).unwrap().unwrap();
+
+            assert_eq!(loaded, SettingsDocument::default());
+            assert_eq!(file.load().unwrap().unwrap(), loaded);
+            assert_eq!(fs::read(file.invalid_backup_path(1)).unwrap(), invalid);
+            assert_eq!(
+                fs::read(file.invalid_backup_path(0)).unwrap(),
+                b"older backup"
+            );
+            assert_no_temporary_files(file.path().parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_configuration_corrected_during_confirmation_is_restored_and_used() {
+        let root = TestDirectory::new("recovery-corrected");
+        let file = test_settings_file(&root, "local");
+        fs::create_dir_all(file.path().parent().unwrap()).unwrap();
+        fs::write(file.path(), b"theme=invalid\n").unwrap();
+        let corrected = b"theme=dark\ndwell_delay_ms=700\n";
+
+        let loaded = file
+            .load_for_startup(|_| {
+                fs::write(file.path(), corrected).unwrap();
+                true
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(loaded.settings().theme(), Theme::Dark);
+        assert_eq!(loaded.settings().dwell_delay_ms(), 700);
+        assert_eq!(fs::read(file.path()).unwrap(), corrected);
+        assert!(!file.invalid_backup_path(0).exists());
+    }
+
+    #[test]
+    fn backup_name_exhaustion_preserves_every_existing_file() {
+        let root = TestDirectory::new("recovery-backups-full");
+        let file = test_settings_file(&root, "local");
+        fs::create_dir_all(file.path().parent().unwrap()).unwrap();
+        let invalid = b"theme=invalid\n";
+        fs::write(file.path(), invalid).unwrap();
+        for attempt in 0..super::INVALID_BACKUP_ATTEMPTS {
+            fs::write(file.invalid_backup_path(attempt), attempt.to_string()).unwrap();
+        }
+
+        assert!(matches!(
+            file.load_for_startup(|_| true),
+            Err(SettingsError::BackupNameExhausted(_))
+        ));
+        assert_eq!(fs::read(file.path()).unwrap(), invalid);
+        for attempt in 0..super::INVALID_BACKUP_ATTEMPTS {
+            assert_eq!(
+                fs::read_to_string(file.invalid_backup_path(attempt)).unwrap(),
+                attempt.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn an_archival_failure_does_not_replace_the_invalid_configuration() {
+        let root = TestDirectory::new("recovery-archive-failure");
+        let file = test_settings_file(&root, "local");
+        fs::create_dir_all(file.path().parent().unwrap()).unwrap();
+        let invalid = b"theme=invalid\n";
+        fs::write(file.path(), invalid).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(file.path())
+            .unwrap();
+
+        assert!(file.load_for_startup(|_| true).is_err());
+        assert_eq!(fs::read(file.path()).unwrap(), invalid);
+        assert!(!file.invalid_backup_path(0).exists());
+        drop(lock);
+    }
+
+    #[test]
+    fn failed_recovery_restores_the_archived_file_when_the_path_is_available() {
+        let root = TestDirectory::new("recovery-restore");
+        let file = test_settings_file(&root, "local");
+        fs::create_dir_all(file.path().parent().unwrap()).unwrap();
+        let invalid = b"theme=invalid\n";
+        fs::write(file.path(), invalid).unwrap();
+        let backup = file.archive_invalid_configuration().unwrap();
+        // Allow restoration by rename while preventing the recovery reader from opening the file.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_DELETE.0)
+            .open(&backup)
+            .unwrap();
+
+        assert!(matches!(
+            file.finish_recovery(&backup),
+            Err(SettingsError::RecoveryFailed {
+                restoration: None,
+                ..
+            })
+        ));
+        drop(lock);
+        assert_eq!(fs::read(file.path()).unwrap(), invalid);
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn recovery_never_replaces_a_configuration_created_after_archival() {
+        let root = TestDirectory::new("recovery-concurrent-config");
+        let file = test_settings_file(&root, "local");
+        fs::create_dir_all(file.path().parent().unwrap()).unwrap();
+        let invalid = b"theme=invalid\n";
+        fs::write(file.path(), invalid).unwrap();
+        let backup = file.archive_invalid_configuration().unwrap();
+        let replacement = b"theme=dark\n";
+        fs::write(file.path(), replacement).unwrap();
+
+        let error = file.finish_recovery(&backup).unwrap_err();
+
+        assert!(error.to_string().contains(&backup.display().to_string()));
+        assert!(matches!(
+            error,
+            SettingsError::RecoveryFailed {
+                restoration: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(fs::read(file.path()).unwrap(), replacement);
+        assert_eq!(fs::read(backup).unwrap(), invalid);
+        assert_no_temporary_files(file.path().parent().unwrap());
+    }
+
+    #[test]
+    fn filesystem_errors_do_not_offer_content_recovery() {
+        let root = TestDirectory::new("recovery-io-error");
+        let file = test_settings_file(&root, "local");
+        fs::create_dir_all(file.path()).unwrap();
+
+        assert!(
+            file.load_for_startup(|_| panic!("I/O failures must not offer a settings reset"))
+                .is_err()
+        );
+        assert!(file.path().is_dir());
     }
 
     #[test]

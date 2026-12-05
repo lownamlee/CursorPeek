@@ -7,6 +7,26 @@ use std::{
 const EXPECTED_ICON_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
+#[test]
+fn release_qualification_rejects_stale_or_incomplete_receipts() {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(repository_path("tools/Test-ReleaseQualification.Tests.ps1"))
+        .output()
+        .expect("the build-bound qualification regression checks should start");
+    assert!(
+        output.status.success(),
+        "qualification receipt regressions failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn repository_path(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
 }

@@ -10,7 +10,8 @@ use crate::{
         ApartmentKind, ApplicationRunError, ComApartment, DPI_DIAGNOSTIC_SUCCESS,
         DpiAwarenessError, MessageWindow, PREVIEW_WINDOW_DIAGNOSTIC_DURATION,
         PREVIEW_WINDOW_PRACTICE_DURATION, SingleInstance, StartupRegistration,
-        activate_existing_instance, shutdown_existing_instance, verify_per_monitor_v2,
+        activate_existing_instance, confirm_settings_recovery, shutdown_existing_instance,
+        verify_per_monitor_v2,
     },
     preview::PreviewSize,
     resolver::{ExplorerResolver, ResolverError},
@@ -98,7 +99,11 @@ fn run_inner(process_mode: ProcessMode) -> Result<(), AppError> {
     match process_mode {
         ProcessMode::Main => {
             let settings_file = SettingsFile::discover()?;
-            let settings = settings_file.load_or_create()?;
+            let Some(settings) = settings_file
+                .load_for_startup(|error| confirm_settings_recovery(&error.to_string()))?
+            else {
+                return Ok(());
+            };
             diagnostics::record(
                 "settings.loaded",
                 format_args!(

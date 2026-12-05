@@ -13,11 +13,45 @@ param(
 
     [string]$Report,
 
+    [string]$Executable,
+
+    [string]$ResolverExecutable,
+
+    [string]$SourceRevision,
+
+    [string]$Receipt,
+
     [switch]$ValidateOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+# A receipt is an operator's assertion that these observations were collected using this exact
+# candidate. Keep it outside Git: committing it would change the source revision being qualified.
+$writeReceipt = -not [string]::IsNullOrWhiteSpace($Receipt)
+if ($writeReceipt -or -not [string]::IsNullOrWhiteSpace($Executable) -or
+    -not [string]::IsNullOrWhiteSpace($ResolverExecutable) -or
+    -not [string]::IsNullOrWhiteSpace($SourceRevision)) {
+    if (-not $writeReceipt -or [string]::IsNullOrWhiteSpace($Executable) -or
+        [string]::IsNullOrWhiteSpace($ResolverExecutable) -or
+        $SourceRevision -cnotmatch '^[0-9a-f]{40}$' -or $ValidateOnly) {
+        throw 'Receipt, Executable, ResolverExecutable, and a lowercase 40-character SourceRevision are required together; ValidateOnly cannot issue a receipt.'
+    }
+    $executablePath = (Resolve-Path -LiteralPath $Executable -ErrorAction Stop).Path
+    if (-not [System.IO.File]::Exists($executablePath)) {
+        throw 'Executable must be one existing file.'
+    }
+    $resolverExecutablePath = (Resolve-Path -LiteralPath $ResolverExecutable -ErrorAction Stop).Path
+    if (-not [System.IO.File]::Exists($resolverExecutablePath)) {
+        throw 'ResolverExecutable must be one existing diagnostic companion.'
+    }
+    $receiptPath = [System.IO.Path]::GetFullPath($Receipt)
+    # Refuse replacement so a failed attempt cannot leave an older PASS at its requested output.
+    if ([System.IO.File]::Exists($receiptPath)) {
+        throw 'Receipt already exists. Use a new candidate receipt path.'
+    }
+}
 
 function Get-Sha256Hex {
     param([Parameter(Mandatory = $true)][string]$LiteralPath)
@@ -37,6 +71,11 @@ function Get-Sha256Hex {
     finally {
         $stream.Dispose()
     }
+}
+
+if ($writeReceipt) {
+    $executableHash = (Get-Sha256Hex $executablePath).ToLowerInvariant()
+    $resolverExecutableHash = (Get-Sha256Hex $resolverExecutablePath).ToLowerInvariant()
 }
 
 if ([string]::IsNullOrWhiteSpace($ScenarioMatrix)) {
@@ -702,6 +741,21 @@ if ([string]::IsNullOrWhiteSpace($Report)) {
     $Report = Join-Path $reportDirectory "windows-release.md"
 }
 $reportPath = [System.IO.Path]::GetFullPath($Report)
+if ($writeReceipt) {
+    foreach ($inputPath in @($resultPaths) + @($windowPath, $scenarioPath, $executablePath, $resolverExecutablePath)) {
+        if ([string]::Equals($receiptPath, $inputPath, [System.StringComparison]::OrdinalIgnoreCase) -or
+            [string]::Equals($reportPath, $inputPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Qualification outputs must not overwrite an executable or raw evidence file.'
+        }
+    }
+    if ([string]::Equals($receiptPath, $reportPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Receipt and report must be separate output files.'
+    }
+    if ((Get-Sha256Hex $executablePath).ToLowerInvariant() -cne $executableHash -or
+        (Get-Sha256Hex $resolverExecutablePath).ToLowerInvariant() -cne $resolverExecutableHash) {
+        throw 'A candidate executable changed during qualification aggregation.'
+    }
+}
 $reportParent = [System.IO.Path]::GetDirectoryName($reportPath)
 if (-not [string]::IsNullOrEmpty($reportParent)) {
     [System.IO.Directory]::CreateDirectory($reportParent) | Out-Null
@@ -758,6 +812,11 @@ $reportLines = @(
     "",
     "> Gate result: **$gateStatus**",
     "",
+    $(if ($writeReceipt) {
+        "Tested source revision: ``$SourceRevision``; executable SHA-256: ``$executableHash``."
+        "Resolver diagnostic companion SHA-256: ``$resolverExecutableHash``."
+        ""
+    }),
     "This report is recomputed from strict raw TSV evidence. It is not a substitute for the raw",
     "sessions, operator notes, VM snapshots, or an independent review of how points were labeled.",
     "",
@@ -828,5 +887,42 @@ Write-Host "Windows qualification report: $reportPath"
 
 if ($gateFailures.Count -ne 0) {
     throw "Windows qualification failed: $($gateFailures -join "; ")."
+}
+if ($writeReceipt) {
+    $evidence = @(
+        foreach ($path in $resultPaths) {
+            [ordered]@{ kind = 'resolver'; name = [System.IO.Path]::GetFileName($path); sha256 = (Get-Sha256Hex $path).ToLowerInvariant() }
+        }
+        [ordered]@{ kind = 'window'; name = [System.IO.Path]::GetFileName($windowPath); sha256 = (Get-Sha256Hex $windowPath).ToLowerInvariant() }
+        [ordered]@{ kind = 'scenario'; name = [System.IO.Path]::GetFileName($scenarioPath); sha256 = (Get-Sha256Hex $scenarioPath).ToLowerInvariant() }
+    )
+    $evidenceNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($entry in $evidence) {
+        if ($entry.name.Length -gt 255 -or $entry.name -match '[/\\:\x00-\x1f]' -or
+            -not $evidenceNames.Add("$($entry.kind):$($entry.name)")) {
+            throw 'Receipt evidence requires distinct, safe basenames for each kind of evidence.'
+        }
+    }
+    $receiptDocument = [ordered]@{
+        schema_version = 1
+        gate_result = 'PASS'
+        source_revision = $SourceRevision
+        executable_sha256 = $executableHash
+        resolver_executable_sha256 = $resolverExecutableHash
+        report_sha256 = (Get-Sha256Hex $reportPath).ToLowerInvariant()
+        resolver_rows = $resolverRows.Count
+        positive_coverage_percent = $coverage
+        wrong_paths = $wrongPathRows.Count
+        runner_failures = $runnerFailureRows.Count
+        resolver_p95_us = $p95
+        window_failures = $windowFailureRows.Count
+        missing_resolver_coverage = @($missingResolverCoverage)
+        missing_window_coverage = @($missingWindowCoverage)
+        evidence = $evidence
+    }
+    $parent = [System.IO.Path]::GetDirectoryName($receiptPath)
+    [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+    [System.IO.File]::WriteAllText($receiptPath, (($receiptDocument | ConvertTo-Json -Depth 6) + "`n"), $utf8WithoutBom)
+    Write-Host "Build-bound qualification receipt: $receiptPath"
 }
 Write-Host "Windows resolver and preview-window release qualification passed."

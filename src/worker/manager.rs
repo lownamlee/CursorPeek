@@ -1657,6 +1657,7 @@ mod tests {
     };
     use cursorpeek_core::{ExplorerWindowId, PhysicalScreenRect, PhysicalScreenSpan};
     use std::{
+        sync::Mutex,
         sync::atomic::{AtomicUsize, Ordering},
         thread,
         time::{Duration, Instant},
@@ -1665,6 +1666,7 @@ mod tests {
     const NONCE: SessionNonce = SessionNonce::from_bytes([0x11; 16]);
     const OTHER_NONCE: SessionNonce = SessionNonce::from_bytes([0x22; 16]);
     static NOTIFICATION_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static NOTIFICATION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn record_notification(increment: usize) {
         NOTIFICATION_COUNT.fetch_add(increment, Ordering::SeqCst);
@@ -1871,6 +1873,7 @@ mod tests {
 
     #[test]
     fn notified_product_request_retains_its_explorer_identity() {
+        let _notification_test_guard = NOTIFICATION_TEST_LOCK.lock().unwrap();
         NOTIFICATION_COUNT.store(0, Ordering::SeqCst);
         let mailbox = LatestRequestMailbox::new();
         let explorer_window = ExplorerWindowId::try_from_raw(0x1234).unwrap();
@@ -1911,6 +1914,7 @@ mod tests {
 
     #[test]
     fn superseded_notified_request_wakes_its_consumer_once() {
+        let _notification_test_guard = NOTIFICATION_TEST_LOCK.lock().unwrap();
         NOTIFICATION_COUNT.store(0, Ordering::SeqCst);
         let mailbox = LatestRequestMailbox::new();
         let older = mailbox

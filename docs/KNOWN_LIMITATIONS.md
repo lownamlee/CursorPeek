@@ -8,7 +8,7 @@ locality, format, or resource checks cannot be satisfied safely.
 
 - CursorPeek supports x64 Windows 10 22H2 and Windows 11. There is no x86 or ARM64 package.
 - Previews work in Windows File Explorer. The desktop, file pickers, archive viewers, third-party
-  file managers, browsers, and other list controls are outside the 0.2 scope.
+  file managers, browsers, and other list controls are outside the current scope.
 - CursorPeek requires one unambiguous local filesystem item from the visible view in the Explorer
   window under the pointer. The window may be inactive, but the item must remain unobscured.
   Folders, virtual Shell items, and ambiguous or changing candidates do not preview.
@@ -24,7 +24,9 @@ locality, format, or resource checks cannot be satisfied safely.
   system. A listed container extension and valid container header do not guarantee that every
   embedded stream is decodable. Native decoding currently runs in the coordinator rather than the
   contained image/text worker. Video controls and scrubbing are not shown; the hover preview loops
-  until dismissed.
+  until dismissed. File-lock validation runs on a background I/O thread and native media loading
+  is asynchronous. A preview stays hidden until ready, and a two-second readiness timeout or
+  playback error dismisses it. This timeout does not provide process isolation for native codecs.
 - GIF and WebP animate only when the entire bounded upgrade fits the documented frame, pixel,
   duration, and payload limits. Otherwise the already-visible first frame remains. ICO uses a
   deterministic first image, and TIFF uses a deterministic first page.
@@ -56,7 +58,7 @@ locality, format, or resource checks cannot be satisfied safely.
 
 ## Distribution and updates
 
-- The 0.2 packages are not Authenticode-signed. Windows SmartScreen or security software may show
+- Packages are not Authenticode-signed. Windows SmartScreen or security software may show
   an unknown-publisher warning. Verify the package with the published `SHA256SUMS.txt` and GitHub
   artifact attestation before running it.
 - CursorPeek has no automatic updater or update notification. Updating requires downloading and
