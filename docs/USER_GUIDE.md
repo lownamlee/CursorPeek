@@ -110,6 +110,9 @@ Playback appears as soon as the verified native player and preview surface are r
 while the pointer remains on the same Explorer item and stops as soon as the preview is dismissed.
 Audio is muted unless **Settings > Video > Play sound** is selected.
 
+The popup stays hidden while the video loads. Moving away cancels the pending preview; a video
+that is not ready within two seconds, or fails during playback, is dismissed.
+
 The popup follows the video's native aspect ratio up to the selected maximum size. The footer shows
 the filename, file size, native video dimensions, and modified time.
 
@@ -273,8 +276,13 @@ including a different cache capacity, exit CursorPeek, edit `config.ini` as UTF-
 Cached preview payloads remain independently capped at 64 MiB.
 
 Malformed UTF-8, duplicate keys, invalid known values, oversized lines/files, or too many unknown
-settings prevent startup and do not overwrite the existing file. Valid bounded unknown keys are
-preserved for forward compatibility.
+settings show a startup recovery dialog with the configuration error. **No** is selected by default
+and exits without changing the file. **Yes** preserves the original as an adjacent `config.ini.invalid`
+backup (or `config.ini.invalid.1` through `.31` when earlier backups exist), then saves and starts with
+defaults. Existing backups are never replaced. If recovery fails, CursorPeek stops and reports whether
+the original was restored or the exact backup path where it remains. Valid bounded unknown keys are
+preserved for forward compatibility. Diagnostic and startup-registration commands remain
+non-interactive and report invalid settings without resetting them.
 
 ## Privacy and containment
 
@@ -361,12 +369,16 @@ or hydrate it and will still reject files that advertise offline or recall attri
 
 ### Settings prevent startup
 
-1. Exit CursorPeek.
-2. Locate the active `config.ini` in the executable directory (portable) or
-   `%LOCALAPPDATA%\CursorPeek` (installed).
-3. Rename the file so it can be recovered.
-4. Start CursorPeek to create defaults.
-5. Reapply settings through the tray or copy back only valid key/value pairs.
+For invalid content, start CursorPeek and read the recovery dialog's file and line details. Choose
+**Yes** to preserve the invalid file and start with defaults, or **No** to leave it untouched and
+correct it manually. Reapply settings through the tray or copy back only valid key/value pairs from
+the preserved backup. A file corrected while the dialog is open is used instead of being reset.
+
+If the file is unwritable, locked, or all 32 backup names already exist, automatic recovery stops.
+Exit CursorPeek, locate `config.ini` in the executable directory (portable) or
+`%LOCALAPPDATA%\CursorPeek` (installed), and correct the permissions or preserve/rename the file
+manually before restarting. Check the reported backup path if a configuration was archived before
+recovery failed; a file created at `config.ini` during recovery is never overwritten.
 
 Do not replace the portable marker with a directory.
 

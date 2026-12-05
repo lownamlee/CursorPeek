@@ -19,6 +19,74 @@ setup notes, and hashes. The checked-in
 [`windows-runtime-observations.md`](windows-runtime-observations.md) records the supplemental
 topology, theme, lifecycle, and input observations.
 
+The checked-in reports are historical observations. They have no tested source or executable
+identity and cannot authorize publication of a new candidate. Do not add a current commit or hash
+to an old report: collect fresh observations for the candidate being released.
+
+## Build-bound release procedure
+
+Release preparation and publication are separate. A stable `vX.Y.Z` tag builds, checks, packages,
+and attests a draft release. Publication never rebuilds the binary after manual qualification.
+
+1. Push the release tag and wait for **Prepare or publish release** to finish preparing the draft.
+2. Download that draft's portable ZIP and verify its published SHA-256/attestation. Retain the ZIP,
+   extracted `CursorPeek.exe`, and `RELEASE-METADATA.json` together. Record the metadata's
+   `source_revision`; use that exact executable for preview-window and interactive checks.
+3. In a clean checkout of that exact tagged commit, build the resolver diagnostic companion using
+   the pinned toolchain and `cargo build --locked --release --features resolver-corpus`. Keep it in
+   a separate directory so it cannot replace the shipped executable. The resolver probe is
+   deliberately absent from the default-feature release; collect resolver TSVs with this companion
+   and record its separate SHA-256. Both builds must come from the same source revision.
+4. Complete the OS/DPI/topology/interaction matrix below using fresh candidate-specific raw
+   sessions. Keep those raw files and the diagnostic companion with the operator notes and VM
+   snapshots. Never reuse a previous candidate's observations with a new binary identity.
+5. Aggregate the evidence with all four binding arguments (substitute the actual candidate paths,
+   revision, and version):
+
+   ```powershell
+   .\tools\Test-WindowsQualification.ps1 `
+       -ResolverResultsDirectory .\corpus\results\candidate `
+       -WindowEvidence .\qualification\evidence\candidate-window.tsv `
+       -Executable .\candidate\CursorPeek.exe `
+       -ResolverExecutable .\candidate-resolver\CursorPeek.exe `
+       -SourceRevision '<40-character tagged commit>' `
+       -Report .\qualification\evidence\candidate-report.md `
+       -Receipt .\qualification\evidence\CursorPeek-X.Y.Z.qualification.json
+   ```
+
+   The receipt is issued only after the complete gate passes. It contains the tagged commit,
+   shipped and diagnostic executable hashes, recomputed metrics, coverage verdicts, raw evidence
+   hashes, and report hash. `-ValidateOnly` cannot issue a receipt. Existing receipt paths are
+   rejected; use a new output path for a new attempt. The receipt records the operator's assertion
+   that the named binaries produced those observations; it cannot authenticate a human observation
+   or detect deliberately relabeled old data. Retain the raw sessions for independent review.
+6. Upload the receipt as the draft's fifth asset, named exactly
+   `CursorPeek-X.Y.Z.qualification.json`. Keep the four prepared assets unchanged:
+
+   ```powershell
+   gh release upload vX.Y.Z .\qualification\evidence\CursorPeek-X.Y.Z.qualification.json
+   ```
+
+7. Dispatch **Prepare or publish release** from the repository's default branch, with `tag` set to
+   `vX.Y.Z`. The trusted default-branch verifier checks the receipt schema and thresholds, tagged
+   commit, clean portable metadata, exact executable hash, canonical asset set, checksums, and
+   remote asset digests. It queries and peels the remote lightweight or annotated tag, then
+   rechecks that remote commit and the asset inventory immediately before publishing. Verification
+   scripts are checked out from the default branch, never from the dispatch input tag.
+
+Do not commit receipts into the release source or rerun preparation after qualification. Keeping
+receipts outside Git avoids changing the commit they identify. A rebuilt or changed candidate
+needs fresh qualification; a failed publication verification leaves the draft unpublished. The
+receipt supplements the prepared `SHA256SUMS.txt`; it does not rewrite that attested manifest.
+
+Run the receipt regressions without a Rust toolchain using:
+
+```powershell
+.\tools\Test-ReleaseQualification.Tests.ps1
+```
+
+The generated regression fixtures are synthetic parser tests, never release evidence.
+
 ## Coverage model
 
 The release matrix is risk-based, not a Cartesian product:

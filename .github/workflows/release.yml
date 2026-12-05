@@ -1,9 +1,15 @@
-name: Publish release
+name: Prepare or publish release
 
 on:
     push:
         tags:
             - "v*.*.*"
+    workflow_dispatch:
+        inputs:
+            tag:
+                description: "Prepared stable tag with an uploaded build-bound qualification receipt"
+                required: true
+                type: string
 
 permissions:
     contents: write
@@ -12,12 +18,13 @@ permissions:
     artifact-metadata: write
 
 concurrency:
-    group: release-${{ github.ref }}
+    group: release-${{ inputs.tag || github.ref_name }}
     cancel-in-progress: false
 
 jobs:
-    publish:
-        name: Rebuild, attest, and publish
+    prepare:
+        if: github.event_name == 'push'
+        name: Rebuild, attest, and prepare draft
         runs-on: windows-2025
         timeout-minutes: 45
 
@@ -358,9 +365,101 @@ jobs:
                       target/release-assets/*-setup.exe
                   sbom-path: target/release-assets/CursorPeek-${{ env.CURSORPEEK_VERSION }}.cdx.json
 
-            - name: Publish verified release
+            - name: Record required manual qualification
               run: |
-                  gh release edit $env:GITHUB_REF_NAME `
-                    --draft=false `
-                    --latest `
-                    --verify-tag
+                  @'
+                  The verified and attested assets remain a draft. Download the exact portable
+                  candidate, complete the Windows qualification matrix, and upload the resulting
+                  CursorPeek-VERSION.qualification.json receipt to this draft. Then dispatch this
+                  workflow from the default branch with the prepared tag to verify and publish.
+                  See qualification/README.md for the complete procedure.
+                  '@ >> $env:GITHUB_STEP_SUMMARY
+
+    publish:
+        if: github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch
+        name: Verify manual qualification and publish existing draft
+        runs-on: windows-2025
+        timeout-minutes: 10
+        permissions:
+            contents: write
+        defaults:
+            run:
+                shell: >-
+                    pwsh -NoLogo -NoProfile -NonInteractive -Command
+                    "$ErrorActionPreference = 'Stop';
+                    $PSNativeCommandUseErrorActionPreference = $true;
+                    . '{0}'"
+        env:
+            GH_TOKEN: ${{ github.token }}
+            QUALIFICATION_TAG: ${{ inputs.tag }}
+        steps:
+            - name: Check out trusted verification scripts
+              uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+              with:
+                  ref: ${{ github.event.repository.default_branch }}
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: Verify exact draft and qualification receipt
+              run: |
+                  $tag = $env:QUALIFICATION_TAG
+                  if ($tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+                      throw 'Qualification publication requires a stable version tag.'
+                  }
+                  $revision = ./tools/Get-ReleaseTagRevision.ps1 `
+                    -Repository $env:GITHUB_REPOSITORY -Tag $tag
+                  if ($revision -cnotmatch '^[0-9a-f]{40}$') {
+                      throw 'Could not resolve the prepared tag to an exact source revision.'
+                  }
+                  $version = $tag.Substring(1)
+                  $release = gh release view $tag --json 'isDraft,isPrerelease,targetCommitish,assets' |
+                    ConvertFrom-Json
+                  if (-not [bool] $release.isDraft -or [bool] $release.isPrerelease) {
+                      throw 'Only an existing normal draft can be qualified and published.'
+                  }
+                  New-Item -ItemType Directory target/qualified-draft | Out-Null
+                  gh release download $tag --dir target/qualified-draft
+                  ./tools/Test-ReleaseQualification.ps1 `
+                    -AssetsDirectory target/qualified-draft `
+                    -SourceRevision $revision `
+                    -Version $version
+                  $files = @(Get-ChildItem -LiteralPath target/qualified-draft -File)
+                  if (@($release.assets).Count -ne $files.Count) {
+                      throw 'Draft asset inventory changed while verifying qualification.'
+                  }
+                  $inventory = @(
+                      foreach ($file in $files) {
+                          $asset = @($release.assets | Where-Object name -CEQ $file.Name)
+                          $digest = 'sha256:' + (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+                          if ($asset.Count -ne 1 -or $asset[0].state -cne 'uploaded' -or
+                              $asset[0].digest -cne $digest -or [long]$asset[0].size -ne $file.Length) {
+                              throw 'Downloaded asset does not match the draft digest and size.'
+                          }
+                          [ordered]@{ name = $file.Name; digest = $digest; size = $file.Length }
+                      }
+                  )
+                  $inventory | ConvertTo-Json | Set-Content -LiteralPath target/verified-draft.json
+                  "QUALIFIED_REVISION=$revision" >> $env:GITHUB_ENV
+
+            - name: Publish the verified asset inventory
+              run: |
+                  $tag = $env:QUALIFICATION_TAG
+                  $revision = ./tools/Get-ReleaseTagRevision.ps1 `
+                    -Repository $env:GITHUB_REPOSITORY -Tag $tag
+                  if ($revision -cne $env:QUALIFIED_REVISION) {
+                      throw 'Prepared source identity changed before publication.'
+                  }
+                  $expected = @(Get-Content -Raw -LiteralPath target/verified-draft.json | ConvertFrom-Json)
+                  $release = gh release view $tag --json 'isDraft,isPrerelease,assets' | ConvertFrom-Json
+                  if (-not [bool] $release.isDraft -or [bool] $release.isPrerelease -or
+                      @($release.assets).Count -ne $expected.Count) {
+                      throw 'Draft state or inventory changed before publication.'
+                  }
+                  foreach ($entry in $expected) {
+                      $asset = @($release.assets | Where-Object name -CEQ $entry.name)
+                      if ($asset.Count -ne 1 -or $asset[0].state -cne 'uploaded' -or
+                          $asset[0].digest -cne $entry.digest -or [long]$asset[0].size -ne $entry.size) {
+                          throw 'Draft asset digest changed before publication.'
+                      }
+                  }
+                  gh release edit $tag --draft=false --latest --verify-tag

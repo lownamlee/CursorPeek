@@ -80,12 +80,19 @@ cannot block the first frame or the next normal hover. The SVG animation path ha
 network access, filesystem resource resolver, or wall-clock input and rejects active content,
 entities, and external references. Video container structure, locality, identity, and resource
 eligibility are checked in a worker. Immediately before native Windows Media Foundation playback,
-the UI process repeats those checks and compares the container family and exact file identity with
-the worker result. It retains a no-write/no-delete handle while the path-only media API is active,
+the coordinator's background I/O thread repeats those checks and compares the container family
+and exact file identity with the worker result. It retains a no-write/no-delete handle while the path-only media API is active,
 preventing replacement of the validated file. One request runs at a time and only the newest
 pending request is retained per worker. A private Job limits each worker to one process and 384
 MiB, kills it when the Job closes, and supports forced timeout recovery. Workers retire after idle
 expiry.
+
+Video lock validation uses one process-wide I/O thread with one active and one latest pending
+request. Native media-item creation is asynchronous, callbacks retain only scalar readiness/error
+state, and the coordinator revalidates the current hover context before displaying ready video.
+Cancellation discards delayed results; a two-second readiness deadline dismisses a pending load.
+Native playback still runs in the coordinator and is not covered by the contained worker's Job or
+forced termination guarantees.
 
 ### Worker spoofing, stale data, and handle inheritance
 

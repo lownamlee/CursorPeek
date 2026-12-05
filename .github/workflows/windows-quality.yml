@@ -22,7 +22,11 @@ jobs:
 
         defaults:
             run:
-                shell: pwsh
+                shell: >-
+                    pwsh -NoLogo -NoProfile -NonInteractive -Command
+                    "$ErrorActionPreference = 'Stop';
+                    $PSNativeCommandUseErrorActionPreference = $true;
+                    . '{0}'"
 
         env:
             CARGO_INCREMENTAL: "0"

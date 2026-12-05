@@ -1,6 +1,7 @@
 use windows::{
     Win32::UI::WindowsAndMessaging::{
-        MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MESSAGEBOX_STYLE, MessageBoxW,
+        IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+        MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
     },
     core::PCWSTR,
 };
@@ -13,18 +14,31 @@ pub(crate) fn show_error(title: &str, message: &str) {
     show(title, message, MB_OK | MB_ICONERROR);
 }
 
-fn show(title: &str, message: &str, style: MESSAGEBOX_STYLE) {
+pub(crate) fn confirm_settings_recovery(error: &str) -> bool {
+    let message = format!(
+        "CursorPeek cannot use its settings:\n\n{error}\n\nStart with default settings?\n\n\
+         Yes preserves the original file beside config.ini as config.ini.invalid (or a numbered \
+         backup), then saves defaults. No exits without changing the file."
+    );
+    show(
+        "CursorPeek settings recovery",
+        &message,
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+    ) == IDYES
+}
+
+fn show(title: &str, message: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let title = wide_z(title);
     let message = wide_z(message);
     // SAFETY: Both strings are terminated and remain alive for this synchronous call. A null owner
     // is appropriate before the application's hidden coordinator window exists.
     unsafe {
-        let _ = MessageBoxW(
+        MessageBoxW(
             None,
             PCWSTR(message.as_ptr()),
             PCWSTR(title.as_ptr()),
             style,
-        );
+        )
     }
 }
 

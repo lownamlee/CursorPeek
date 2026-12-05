@@ -13,7 +13,7 @@ mod tray;
 mod window;
 
 pub(crate) use com::{ApartmentKind, ComApartment};
-pub(crate) use dialog::{show_error, show_information};
+pub(crate) use dialog::{confirm_settings_recovery, show_error, show_information};
 pub(crate) use dpi::{
     DIAGNOSTIC_SUCCESS as DPI_DIAGNOSTIC_SUCCESS, DpiAwarenessError, verify_per_monitor_v2,
 };

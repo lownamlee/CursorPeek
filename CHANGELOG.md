@@ -4,6 +4,28 @@ This file records user-visible changes to CursorPeek. Release dates are added on
 
 ## Unreleased
 
+### Added
+
+- Offer to recover invalid settings at startup, preserving the original configuration in a
+  numbered backup before saving defaults. Declining recovery leaves the file untouched.
+- Bind Windows qualification to the tagged source revision and exact release executable, with a
+  receipt checked before a prepared draft can be published.
+
+### Changed
+
+- Load video previews asynchronously after background file-lock validation. Cancel pending loads
+  when the hover ends, and dismiss loads that are not ready within two seconds.
+- Prepare release assets as drafts; publish them through an explicit workflow dispatch after the
+  exact candidate passes the manual Windows qualification matrix.
+- Separate video playback, window settings commands, and Windows UI tests into focused modules.
+
+### Fixed
+
+- Handle asynchronous video playback errors by dismissing the preview and recording the failure
+  in diagnostic builds.
+- Prevent notification tests from interfering with each other's shared counter.
+- Stop Windows quality and security workflow steps on the first failed native command.
+
 ## [0.4.0] - 2026-07-30
 
 This release adds contained visual and animated SVG previews and restores animated GIF and WebP
